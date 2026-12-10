@@ -4278,6 +4278,8 @@ class TorchModelTests(unittest.TestCase):
             ["torchrun", "--nproc_per_node=1", "train.py", "--model", "org/Tiny"],
             ["python3", "-Xfrozen_modules=off", "-m", "torch.distributed.run", "train.py", "--model", "org/Tiny"],
             ["accelerate", "launch", "train.py", "--pretrained-model-name-or-path", "org/Tiny"],
+            ["python3", "-m", "torch.distributed.launch", "train.py", "--model-name-or-path", "org/Tiny"],
+            ["python3", "-m", "accelerate.commands.launch", "train.py", "--model_name_or_path", "org/Tiny"],
         ):
             detail = ProcDetail(123, os.path.basename(cmdline[0]), cmdline=cmdline)
             self.scan(detail, [])
@@ -4321,6 +4323,58 @@ class TorchModelTests(unittest.TestCase):
         self.assertEqual(detail.models[0].sources, ["path-arg"])
         self.assertIsNone(detail.models[0].store_name)
         self.assertEqual(detail.torch_arg, "org/Other")
+
+    def test_a_numbered_bin_shard_blob_is_named_from_the_snapshot(self):
+        repo = self.root / "hub" / "models--org--Tiny"
+        first = repo / "blobs" / "shard-a"
+        second = repo / "blobs" / "shard-b"
+        first.parent.mkdir(parents=True)
+        first.write_bytes(self.blob)
+        second.write_bytes(self.blob)
+        snap = repo / "snapshots" / "rev"
+        snap.mkdir(parents=True)
+        (snap / "pytorch_model-00001-of-00002.bin").symlink_to(os.path.relpath(first, snap))
+        (snap / "pytorch_model-00002-of-00002.bin").symlink_to(os.path.relpath(second, snap))
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py"])
+        self.scan(detail, [SimpleNamespace(path=str(first), rss=1),
+                           SimpleNamespace(path=str(second), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([m.store_name for m in detail.models], ["org/Tiny", "org/Tiny"])
+        self.assertTrue(all(m.sources == ["mapped"] for m in detail.models))
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail)
+        self.assertEqual(row.inside, "org/Tiny")
+
+    def test_a_small_pytorch_model_bin_is_not_listed(self):
+        folder = self.root / "Tiny"
+        folder.mkdir()
+        small = folder / "pytorch_model.bin"
+        weights = folder / "model.safetensors"
+        small.write_bytes(self.blob)
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py"])
+        self.scan(detail, [SimpleNamespace(path=str(small), rss=1),
+                           SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([m.path for m in detail.models], [str(weights)])
+
+    def test_an_unsearchable_file_argument_stays_a_launch_argument(self):
+        hidden = self.root / "hidden"
+        hidden.mkdir()
+        (hidden / "weights.safetensors").write_bytes(self.blob)
+        cache = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        mapped = cache / "model.safetensors"
+        mapped.write_bytes(self.blob)
+        self.addCleanup(hidden.chmod, 0o755)
+        hidden.chmod(0)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model", "hidden/weights.safetensors"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(mapped), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "weights.safetensors")
 
 
 class FormatMetricTests(unittest.TestCase):
