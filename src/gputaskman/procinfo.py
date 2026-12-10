@@ -133,6 +133,7 @@ class ProcDetail:
     candidates: list[MappedModel] = field(default_factory=list)  # installed with the app, not proven loaded
     ports: list[int] = field(default_factory=list)
     mlx_arg: str = ""  # mlx_lm/mlx_vlm --model with no mapped file: a launch argument, not a size or residency
+    torch_arg: str = ""  # PyTorch model argument with no mapped file: a launch argument, not a size or residency
     parents: list[int] | None = None  # parent PIDs, looked up once (each lookup enumerates all processes)
     access_denied: bool = False
     maps_time: float = 0.0  # when memory maps were last scanned
@@ -149,6 +150,13 @@ class ProcDetail:
     @property
     def is_diffusion(self) -> bool:
         return _is_diffusion_cmdline(self.cmdline)
+
+    def launch_labels(self) -> list[str]:
+        labels = []
+        for value in (self.mlx_arg, self.torch_arg):
+            if value and value not in labels:
+                labels.append(value)
+        return labels
 
     @property
     def foundry_local(self) -> bool:
@@ -258,6 +266,13 @@ def target_path(pid: int | None, path: str) -> str | None:
 
 _PY = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.I)
 _MLX_WEIGHT = re.compile(r"^model(?:-\d{1,5}-of-\d{1,5})?\.safetensors$", re.I)
+_TORCH_WEIGHT = re.compile(
+    r"^(?:model\.safetensors|pytorch_model\.(?:safetensors|bin)|"
+    r"(?:model|pytorch_model)-\d{1,5}-of-\d{1,5}\.(?:safetensors|bin))$",
+    re.I)
+_TORCH_MODULES = ("torch.distributed.run", "torch.distributed.launch", "accelerate.commands.launch")
+_TORCH_FLAGS = ("--model", "--model_name_or_path", "--model-name-or-path",
+                "--pretrained_model_name_or_path", "--pretrained-model-name-or-path")
 _REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,96}/[A-Za-z0-9][A-Za-z0-9._-]{0,96}$")
 
 
@@ -268,13 +283,10 @@ def _mlx_tool(name: str) -> bool:
     return base in ("mlx_lm", "mlx_vlm") or base.startswith(("mlx_lm.", "mlx_vlm."))
 
 
-def _mlx_command(cmd: list[str]) -> bool:
-    if not cmd:
-        return False
-    if _mlx_tool(cmd[0]):
-        return True
-    if not _PY.fullmatch(os.path.basename(cmd[0])):
-        return False
+def _python_payload(cmd: list[str]) -> list[str]:
+    """Arguments after a python interpreter and its flags. Empty when cmd is not python."""
+    if not cmd or not _PY.fullmatch(os.path.basename(cmd[0])):
+        return []
     args, i = cmd[1:], 0
     while i < len(args):
         arg = args[i]
@@ -285,9 +297,18 @@ def _mlx_command(cmd: list[str]) -> bool:
             i += 2 if arg in ("-X", "-W") and i + 1 < len(args) else 1
             continue
         break
-    if i < len(args) and args[i] == "-m" and i + 1 < len(args):
-        return _mlx_tool(args[i + 1])
-    return i < len(args) and _mlx_tool(args[i])
+    return args[i:]
+
+
+def _mlx_command(cmd: list[str]) -> bool:
+    if not cmd:
+        return False
+    if _mlx_tool(cmd[0]):
+        return True
+    payload = _python_payload(cmd)
+    if len(payload) >= 2 and payload[0] == "-m":
+        return _mlx_tool(payload[1])
+    return bool(payload) and _mlx_tool(payload[0])
 
 
 def _mlx_model_arg(cmd: list[str]) -> str:
@@ -353,9 +374,53 @@ def _direct_child(path: str, directory: str) -> bool:
         return False
 
 
-def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
-    """Name mapped MLX weights. An unmatched --model value is a launch argument, with no byte size."""
-    arg = _mlx_model_arg(cmd)
+def _torch_tool(name: str) -> bool:
+    base = os.path.basename(name).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base in ("torchrun", "accelerate")
+
+
+def _torch_command(cmd: list[str]) -> bool:
+    if not cmd:
+        return False
+    if _torch_tool(cmd[0]):
+        return True
+    payload = _python_payload(cmd)
+    if len(payload) >= 2 and payload[0] == "-m":
+        return payload[1] in _TORCH_MODULES
+    return bool(payload) and _torch_tool(payload[0])
+
+
+def _could_be_model_path(arg: str, pid: int | None) -> bool:
+    """A --model value that is a real path, or a path this process could not check."""
+    local, known = _resolved_model_arg(arg, pid)
+    if not known or not local:
+        return False
+    directory, named, ruled_out = _checked_local(local)
+    return not ruled_out or directory is not None or named is not None
+
+
+def _torch_model_arg(cmd: list[str], pid: int | None, runtime: bool) -> str:
+    """Last PyTorch model path or repo id. A bare --model word is an architecture name and is ignored."""
+    if not runtime and not _torch_command(cmd):
+        return ""
+    found = ""
+    for i, token in enumerate(cmd):
+        key, sep, value = token.partition("=")
+        if key not in _TORCH_FLAGS:
+            continue
+        val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else "")
+        if not val or val.startswith("-") or "\0" in val or "://" in val:
+            continue
+        if key == "--model" and not _repo_id(val) and not _could_be_model_path(val, pid):
+            continue
+        found = val
+    return found
+
+
+def _apply_weight_name(models: dict, arg: str, pid: int | None, runtime: bool, weight_re: re.Pattern) -> str:
+    """Name mapped weights. An unmatched model argument is a launch argument, with no byte size."""
     if not runtime and not arg:
         return ""
     local, ruled_out = _resolved_model_arg(arg, pid) if arg else (None, True)
@@ -367,7 +432,8 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
     matched = named_key is not None and named_key in models
     for model in models.values():
         safetensors = model.path.lower().endswith(".safetensors")
-        if not safetensors and not model.store_name:
+        weight = bool(weight_re.match(os.path.basename(model.path)))
+        if not safetensors and not weight and not model.store_name:
             continue
         if "mapped" not in model.sources and "cmdline" not in model.sources:
             continue  # a path-arg stays informational and keeps whatever name it already has
@@ -380,7 +446,6 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
             model.add_source("cmdline")
         if hit:
             matched = True
-        weight = safetensors and bool(_MLX_WEIGHT.match(os.path.basename(model.path)))
         if model.store_name or not (hit or ((runtime or arg) and weight)):
             continue
         parent = os.path.basename(os.path.dirname(model.path))
@@ -389,6 +454,14 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
         elif weight and parent not in ("", ".", os.sep):
             model.store_name = parent
     return "" if matched or not arg else _launch_label(arg, directory)
+
+
+def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
+    return _apply_weight_name(models, _mlx_model_arg(cmd), pid, runtime, _MLX_WEIGHT)
+
+
+def _apply_torch(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
+    return _apply_weight_name(models, _torch_model_arg(cmd, pid, runtime), pid, runtime, _TORCH_WEIGHT)
 
 
 def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
@@ -736,6 +809,7 @@ class ProcInspector:
                 models[key] = model
         d.runtimes = _match_runtimes(dlls)
         d.mlx_arg = _apply_mlx(models, d.cmdline, d.pid, "MLX" in d.runtimes)
+        d.torch_arg = _apply_torch(models, d.cmdline, d.pid, "PyTorch" in d.runtimes)
         d.models = sorted(models.values(), key=lambda m: (not m.has_model_evidence, -m.size))
         ai = any(r in AI_RUNTIMES for r in d.runtimes)
         d.candidates = installed_models(d.exe) if ai and not d.has_model_evidence else []

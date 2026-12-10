@@ -1025,8 +1025,10 @@ def _model_label(proc: dict) -> str:
                 shown.append(_plain(name))
     else:
         shown.extend(_file_labels(proc))
-    extra = proc.get("mlx_model")
-    if isinstance(extra, str) and extra:
+    for key in ("mlx_model", "torch_model"):
+        extra = proc.get(key)
+        if not isinstance(extra, str) or not extra:
+            continue
         extra = _plain(extra)
         if extra and extra not in shown:
             shown.append(f"{extra} (launch arg)")
