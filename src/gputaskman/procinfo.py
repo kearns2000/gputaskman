@@ -429,7 +429,8 @@ def _apply_weight_name(models: dict, arg: str, pid: int | None, runtime: bool, w
         directory, named, checked = _checked_local(local)
         ruled_out = ruled_out and checked
     named_key = file_key(named) if named else None
-    matched = named_key is not None and named_key in models
+    named_model = models.get(named_key)
+    matched = named_model is not None and named_model.has_model_evidence
     for model in models.values():
         safetensors = model.path.lower().endswith(".safetensors")
         weight = bool(weight_re.match(os.path.basename(model.path)))
@@ -461,20 +462,21 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
 
 
 def _apply_torch(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
-    return _apply_weight_name(models, _torch_model_arg(cmd, pid, runtime), pid, runtime, _TORCH_WEIGHT)
+    arg = "" if _mlx_command(cmd) else _torch_model_arg(cmd, pid, runtime)
+    return _apply_weight_name(models, arg, pid, runtime, _TORCH_WEIGHT)
 
 
 def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
-    """Model paths given to known model flags. A relative path is resolved against the target's cwd
-    (looked up once, only when needed), never the monitor's; it is skipped when that cwd is unknown."""
+    """Existing files from the last value of each model flag. A relative path with an unknown cwd is skipped."""
     paths = []
     flags = _model_flags(cmd)
     cwd, cwd_checked = "", False
-    for i, arg in enumerate(cmd):
-        val = None
-        key, sep, value = arg.partition("=")
-        if key in flags:
-            val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None)
+    for i in range(len(cmd) - 1, -1, -1):
+        key, sep, value = cmd[i].partition("=")
+        if key not in flags:
+            continue
+        flags.remove(key)
+        val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None)
         if not val:
             continue
         if not os.path.isabs(val):
@@ -487,6 +489,7 @@ def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
                 continue  # e.g. a Windows drive-relative path on another drive
         if os.path.isfile(val):
             paths.append(os.path.abspath(val))
+    paths.reverse()
     return paths
 
 
@@ -503,7 +506,7 @@ def _is_model_file(ext: str, size: int, gg: bool, store: str | None) -> bool:
 def _models_from_path_args(d: ProcDetail) -> list[MappedModel]:
     """Bounded file hints, not model selection: no model contents beyond GGUF magic."""
     cmd = d.cmdline[1:PATH_ARG_TOKENS + 1]
-    flags = _model_flags(cmd)
+    flags = _model_flags(cmd).union(_TORCH_FLAGS)
     found: list[MappedModel] = []
     seen: set[str] = set()
     cwd, cwd_checked = "", False

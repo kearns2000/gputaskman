@@ -1708,6 +1708,16 @@ class ModelTests(unittest.TestCase):
             finally:
                 os.chdir(old)
 
+    def test_repeated_model_flags_keep_the_last_file_and_other_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old, new, projector, draft, lora = [
+                Path(directory) / name for name in ("old.gguf", "new.gguf", "mmproj.gguf", "draft.gguf", "lora.gguf")]
+            for path in (old, new, projector, draft, lora):
+                path.touch()
+            cmd = ["llama-server", "--model", str(old), "--mmproj", str(projector), f"--model={new}",
+                   "--model-draft", str(draft), "--lora", str(lora)]
+            self.assertEqual(_models_from_cmdline(cmd), [str(projector), str(new), str(draft), str(lora)])
+
     def test_layer_and_kv_estimates(self):
         model = GgufInfo(
             path="model.gguf", file_size=1000, version=3,
@@ -3884,6 +3894,17 @@ class ExplainTests(unittest.TestCase):
                         self.assertNotIn(windows_only, text)
 
 
+def stat_denied_at(path):
+    real_stat = os.stat
+
+    def stat_with_denial(candidate, *args, **kwargs):
+        if isinstance(candidate, str) and os.path.normpath(candidate) == str(path):
+            raise PermissionError(candidate)
+        return real_stat(candidate, *args, **kwargs)
+
+    return patch("gputaskman.procinfo.os.stat", new=stat_with_denial)
+
+
 class MlxModelTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -4013,16 +4034,13 @@ class MlxModelTests(unittest.TestCase):
         self.assertEqual(detail.mlx_arg, "")
 
     def test_an_unsearchable_local_folder_does_not_confirm_a_repo_id(self):
-        hidden = self.root / "mlx-community"
-        (hidden / "Tiny").mkdir(parents=True)
         cache = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
         cache.mkdir(parents=True)
         weights = cache / "model.safetensors"
         weights.write_bytes(self.blob)
-        self.addCleanup(hidden.chmod, 0o755)
-        hidden.chmod(0)
         detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
-        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                stat_denied_at(self.root / "mlx-community" / "Tiny"):
             self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
         self.assertEqual(detail.models[0].sources, ["mapped"])
         self.assertEqual(detail.models[0].evidence, "in use (mapped)")
@@ -4133,6 +4151,22 @@ class MlxModelTests(unittest.TestCase):
         from gputaskman.replay import _model_label
         self.assertEqual(_model_label(data), "path-arg (unproven): model.safetensors, mlx-community/Tiny (launch arg)")
 
+    def test_mlx_launch_argument_is_not_also_a_pytorch_argument(self):
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "org/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(self.root / "libmlx.dylib"), rss=0),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.runtimes, ["PyTorch", "MLX"])
+        self.assertEqual(detail.mlx_arg, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "")
+        s = snapshot()
+        s.procs[0] = ProcRow(123, detail.name, "AI", ProcGpu(), detail)
+        data = to_dict(s)["processes"][0]
+        self.assertEqual(data["mlx_model"], "org/Tiny")
+        self.assertNotIn("torch_model", data)
+        data["torch_model"] = data["mlx_model"]
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "org/Tiny (launch arg)")
+
     def test_other_runtimes_and_other_commands_are_unchanged(self):
         folder = self.root / "MyModel"
         folder.mkdir()
@@ -4219,19 +4253,17 @@ class TorchModelTests(unittest.TestCase):
         self.assertEqual(detail.torch_arg, "org/Tiny")
 
     def test_an_unsearchable_local_folder_does_not_confirm_a_repo_id(self):
-        hidden = self.root / "org"
-        (hidden / "Tiny").mkdir(parents=True)
         cache = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
         cache.mkdir(parents=True)
         weights = cache / "model.safetensors"
         weights.write_bytes(self.blob)
-        self.addCleanup(hidden.chmod, 0o755)
-        hidden.chmod(0)
         detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "org/Tiny"])
-        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                stat_denied_at(self.root / "org" / "Tiny"):
             self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
                                SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
         self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
         self.assertEqual(detail.torch_arg, "org/Tiny")
 
     def test_an_architecture_name_is_left_unused(self):
@@ -4294,6 +4326,42 @@ class TorchModelTests(unittest.TestCase):
         with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
             self.scan(detail, [])
         self.assertEqual(detail.torch_arg, "org/Tiny")
+
+    def test_a_later_repo_id_does_not_confirm_the_earlier_model_file(self):
+        weights = self.root / "old" / "model.safetensors"
+        weights.parent.mkdir()
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model", str(weights), "--model", "org/New"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["mapped"])])
+        self.assertEqual(detail.torch_arg, "org/New")
+
+    def test_unmapped_files_passed_to_model_path_flags_are_only_launch_arguments(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        torch = SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)
+        for flag in ("--model_name_or_path", "--model-name-or-path",
+                     "--pretrained_model_name_or_path", "--pretrained-model-name-or-path"):
+            for args in ([flag, str(weights)], [f"{flag}={weights}"]):
+                for exe, maps, label in (("python3", [torch], weights.name), ("torchrun", [], weights.name),
+                                         ("python3", [], "")):
+                    with self.subTest(args=args, exe=exe, label=label):
+                        detail = ProcDetail(123, exe, cmdline=[exe, "train.py", *args])
+                        self.scan(detail, maps)
+                        self.assertEqual(detail.models, [])
+                        self.assertEqual(detail.torch_arg, label)
+
+    def test_a_positional_path_hint_does_not_hide_the_same_file_as_a_launch_argument(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "torchrun", cmdline=[
+            "torchrun", "train.py", "--model-name-or-path", str(weights), str(weights)])
+        self.scan(detail, [])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["path-arg"])])
+        self.assertEqual(detail.torch_arg, weights.name)
 
     def test_an_unmatched_repo_id_has_no_size(self):
         detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "org/Tiny"])
@@ -4358,21 +4426,19 @@ class TorchModelTests(unittest.TestCase):
         self.assertEqual([m.path for m in detail.models], [str(weights)])
 
     def test_an_unsearchable_file_argument_stays_a_launch_argument(self):
-        hidden = self.root / "hidden"
-        hidden.mkdir()
-        (hidden / "weights.safetensors").write_bytes(self.blob)
+        hidden = self.root / "hidden" / "weights.safetensors"
+        hidden.parent.mkdir()
+        hidden.write_bytes(self.blob)
         cache = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
         cache.mkdir(parents=True)
         mapped = cache / "model.safetensors"
         mapped.write_bytes(self.blob)
-        self.addCleanup(hidden.chmod, 0o755)
-        hidden.chmod(0)
         detail = ProcDetail(123, "python3", cmdline=[
             "python3", "train.py", "--model", "hidden/weights.safetensors"])
-        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), stat_denied_at(hidden):
             self.scan(detail, [SimpleNamespace(path=str(mapped), rss=1),
                                SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
-        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(mapped), ["mapped"])])
         self.assertEqual(detail.models[0].store_name, "org/Tiny")
         self.assertEqual(detail.torch_arg, "weights.safetensors")
 
