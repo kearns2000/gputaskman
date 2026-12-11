@@ -803,7 +803,11 @@ class ProcInspector:
             if key in models:
                 models[key].add_source("cmdline")
             else:
-                models[key] = make_model(path, os.path.getsize(path), None, is_gguf(path), "cmdline")
+                try:
+                    size = os.path.getsize(path)  # isfile can succeed, then the file can go away
+                except OSError:
+                    continue
+                models[key] = make_model(path, size, None, is_gguf(path), "cmdline")
         for model in _models_from_path_args(d):
             key = file_key(model.path)
             if key in models:

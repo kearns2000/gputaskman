@@ -3895,11 +3895,16 @@ class ExplainTests(unittest.TestCase):
 
 
 def stat_denied_at(path):
+    """Deny stat for this path. Windows may hand the same file back under another spelling."""
     real_stat = os.stat
+    denied = os.path.normcase(os.path.normpath(os.fspath(path)))
+    tail = os.path.normcase(os.path.join(path.parent.name, path.name))
 
     def stat_with_denial(candidate, *args, **kwargs):
-        if isinstance(candidate, str) and os.path.normpath(candidate) == str(path):
-            raise PermissionError(candidate)
+        if isinstance(candidate, (str, os.PathLike)):
+            text = os.path.normcase(os.path.normpath(os.fspath(candidate)))
+            if text == denied or text.endswith(os.sep + tail):
+                raise PermissionError(os.fspath(candidate))
         return real_stat(candidate, *args, **kwargs)
 
     return patch("gputaskman.procinfo.os.stat", new=stat_with_denial)
