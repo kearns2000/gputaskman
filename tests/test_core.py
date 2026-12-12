@@ -1708,15 +1708,22 @@ class ModelTests(unittest.TestCase):
             finally:
                 os.chdir(old)
 
-    def test_repeated_model_flags_keep_the_last_file_and_other_flags(self):
+    def test_repeated_model_flags_keep_every_file(self):
         with tempfile.TemporaryDirectory() as directory:
-            old, new, projector, draft, lora = [
-                Path(directory) / name for name in ("old.gguf", "new.gguf", "mmproj.gguf", "draft.gguf", "lora.gguf")]
-            for path in (old, new, projector, draft, lora):
+            old, new, projector, draft, first, second = [
+                Path(directory) / name for name in (
+                    "old.gguf", "new.gguf", "mmproj.gguf", "draft.gguf", "a.gguf", "b.gguf")]
+            for path in (old, new, projector, draft, first, second):
                 path.touch()
-            cmd = ["llama-server", "--model", str(old), "--mmproj", str(projector), f"--model={new}",
-                   "--model-draft", str(draft), "--lora", str(lora)]
-            self.assertEqual(_models_from_cmdline(cmd), [str(projector), str(new), str(draft), str(lora)])
+            cmd = ["llama-server", "--lora", str(first), "--model", str(old), "--mmproj", str(projector),
+                   "--lora", str(second), f"--model={new}", "--model-draft", str(draft)]
+            self.assertEqual(_models_from_cmdline(cmd), [
+                str(first), str(old), str(projector), str(second), str(new), str(draft)])
+            detail = ProcDetail(1, "llama-server", cmdline=cmd)
+            with patch("gputaskman.procinfo._memory_maps", return_value=[]):
+                ProcInspector().scan(detail)
+            self.assertEqual({m.path for m in detail.models},
+                             {str(first), str(old), str(projector), str(second), str(new), str(draft)})
 
     def test_layer_and_kv_estimates(self):
         model = GgufInfo(
@@ -4351,12 +4358,14 @@ class TorchModelTests(unittest.TestCase):
         for flag in ("--model_name_or_path", "--model-name-or-path",
                      "--pretrained_model_name_or_path", "--pretrained-model-name-or-path"):
             for args in ([flag, str(weights)], [f"{flag}={weights}"]):
-                for exe, maps, label in (("python3", [torch], weights.name), ("torchrun", [], weights.name),
-                                         ("python3", [], "")):
+                for exe, maps, label, sources in (
+                        ("python3", [torch], weights.name, []),
+                        ("torchrun", [], weights.name, []),
+                        ("python3", [], "", [["path-arg"]])):
                     with self.subTest(args=args, exe=exe, label=label):
                         detail = ProcDetail(123, exe, cmdline=[exe, "train.py", *args])
                         self.scan(detail, maps)
-                        self.assertEqual(detail.models, [])
+                        self.assertEqual([m.sources for m in detail.models], sources)
                         self.assertEqual(detail.torch_arg, label)
 
     def test_a_positional_path_hint_does_not_hide_the_same_file_as_a_launch_argument(self):
@@ -4429,6 +4438,41 @@ class TorchModelTests(unittest.TestCase):
                            SimpleNamespace(path=str(weights), rss=1),
                            SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
         self.assertEqual([m.path for m in detail.models], [str(weights)])
+
+    def test_torchrun_keeps_an_unmapped_model_file_as_a_launch_argument(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "torchrun", cmdline=["torchrun", "train.py", "--model", str(weights)])
+        self.scan(detail, [])
+        self.assertEqual(detail.models, [])
+        self.assertEqual(detail.torch_arg, weights.name)
+
+    def test_a_later_pytorch_flag_replaces_an_earlier_model_file(self):
+        earlier, later = self.root / "old.safetensors", self.root / "new.safetensors"
+        earlier.write_bytes(self.blob)
+        later.write_bytes(self.blob)
+        detail = ProcDetail(123, "torchrun", cmdline=[
+            "torchrun", "train.py", "--model", str(earlier), "--model_name_or_path", str(later)])
+        self.scan(detail, [])
+        self.assertEqual(detail.models, [])
+        self.assertEqual(detail.torch_arg, later.name)
+        mapped = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model", str(earlier), "--model", str(later)])
+        self.scan(mapped, [SimpleNamespace(path=str(earlier), rss=1),
+                           SimpleNamespace(path=str(later), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual({m.path: m.sources for m in mapped.models},
+                         {str(earlier): ["mapped"], str(later): ["mapped", "cmdline"]})
+        self.assertEqual(mapped.torch_arg, "")
+
+    def test_a_custom_app_keeps_a_pytorch_flag_as_a_path_argument(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "app.py", "--model-name-or-path", str(weights)])
+        self.scan(detail, [])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["path-arg"])])
+        self.assertEqual(detail.torch_arg, "")
 
     def test_an_unsearchable_file_argument_stays_a_launch_argument(self):
         hidden = self.root / "hidden" / "weights.safetensors"

@@ -392,6 +392,11 @@ def _torch_command(cmd: list[str]) -> bool:
     return bool(payload) and _torch_tool(payload[0])
 
 
+def _torch_handles(cmd: list[str], runtime: bool) -> bool:
+    """PyTorch or its launcher owns the model flags. An mlx command keeps its own --model."""
+    return not _mlx_command(cmd) and (runtime or _torch_command(cmd))
+
+
 def _could_be_model_path(arg: str, pid: int | None) -> bool:
     """A --model value that is a real path, or a path this process could not check."""
     local, known = _resolved_model_arg(arg, pid)
@@ -462,21 +467,23 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
 
 
 def _apply_torch(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
-    arg = "" if _mlx_command(cmd) else _torch_model_arg(cmd, pid, runtime)
+    arg = _torch_model_arg(cmd, pid, runtime) if _torch_handles(cmd, runtime) else ""
     return _apply_weight_name(models, arg, pid, runtime, _TORCH_WEIGHT)
 
 
-def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
-    """Existing files from the last value of each model flag. A relative path with an unknown cwd is skipped."""
+def _models_from_cmdline(cmd: list[str], pid: int | None = None, skip: set[str] | None = None) -> list[str]:
+    """Model paths given to known model flags. A relative path is resolved against the target's cwd
+    (looked up once, only when needed), never the monitor's; it is skipped when that cwd is unknown."""
     paths = []
     flags = _model_flags(cmd)
+    if skip:
+        flags.difference_update(skip)
     cwd, cwd_checked = "", False
-    for i in range(len(cmd) - 1, -1, -1):
-        key, sep, value = cmd[i].partition("=")
-        if key not in flags:
-            continue
-        flags.remove(key)
-        val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None)
+    for i, arg in enumerate(cmd):
+        val = None
+        key, sep, value = arg.partition("=")
+        if key in flags:
+            val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None)
         if not val:
             continue
         if not os.path.isabs(val):
@@ -489,7 +496,6 @@ def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
                 continue  # e.g. a Windows drive-relative path on another drive
         if os.path.isfile(val):
             paths.append(os.path.abspath(val))
-    paths.reverse()
     return paths
 
 
@@ -503,10 +509,10 @@ def _is_model_file(ext: str, size: int, gg: bool, store: str | None) -> bool:
     return size >= 4 * MiB
 
 
-def _models_from_path_args(d: ProcDetail) -> list[MappedModel]:
+def _models_from_path_args(d: ProcDetail, held: tuple[str, ...] = ()) -> list[MappedModel]:
     """Bounded file hints, not model selection: no model contents beyond GGUF magic."""
     cmd = d.cmdline[1:PATH_ARG_TOKENS + 1]
-    flags = _model_flags(cmd).union(_TORCH_FLAGS)
+    flags = _model_flags(cmd).union(held)
     found: list[MappedModel] = []
     seen: set[str] = set()
     cwd, cwd_checked = "", False
@@ -798,7 +804,9 @@ class ProcInspector:
             store = store_name(path)
             if _is_model_file(ext, size, gg, store):
                 models[file_key(path)] = make_model(path, size, m.rss, gg, "mapped", store)
-        for path in _models_from_cmdline(d.cmdline, d.pid):
+        d.runtimes = _match_runtimes(dlls)
+        torch_owns = _torch_handles(d.cmdline, "PyTorch" in d.runtimes)
+        for path in _models_from_cmdline(d.cmdline, d.pid, set(_TORCH_FLAGS) if torch_owns else None):
             key = file_key(path)
             if key in models:
                 models[key].add_source("cmdline")
@@ -808,13 +816,12 @@ class ProcInspector:
                 except OSError:
                     continue
                 models[key] = make_model(path, size, None, is_gguf(path), "cmdline")
-        for model in _models_from_path_args(d):
+        for model in _models_from_path_args(d, _TORCH_FLAGS if torch_owns else ()):
             key = file_key(model.path)
             if key in models:
                 models[key].add_source("path-arg")
             else:
                 models[key] = model
-        d.runtimes = _match_runtimes(dlls)
         d.mlx_arg = _apply_mlx(models, d.cmdline, d.pid, "MLX" in d.runtimes)
         d.torch_arg = _apply_torch(models, d.cmdline, d.pid, "PyTorch" in d.runtimes)
         d.models = sorted(models.values(), key=lambda m: (not m.has_model_evidence, -m.size))
