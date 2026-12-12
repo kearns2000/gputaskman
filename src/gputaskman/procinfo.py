@@ -436,6 +436,8 @@ def _apply_weight_name(models: dict, arg: str, pid: int | None, runtime: bool, w
     named_key = file_key(named) if named else None
     named_model = models.get(named_key)
     matched = named_model is not None and named_model.has_model_evidence
+    if named_model is not None and "mapped" in named_model.sources:
+        named_model.add_source("cmdline")  # the flag names this mapped file, whatever its filename is
     for model in models.values():
         safetensors = model.path.lower().endswith(".safetensors")
         weight = bool(weight_re.match(os.path.basename(model.path)))

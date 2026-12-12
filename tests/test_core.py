@@ -4439,6 +4439,16 @@ class TorchModelTests(unittest.TestCase):
                            SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
         self.assertEqual([m.path for m in detail.models], [str(weights)])
 
+    def test_a_mapped_file_the_flag_names_keeps_cmdline_evidence(self):
+        weights = self.root / "foo.gguf"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", str(weights)])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["mapped", "cmdline"])])
+        self.assertEqual(detail.models[0].evidence, "confirmed (mapped+cmdline)")
+        self.assertEqual(detail.torch_arg, "")
+
     def test_torchrun_keeps_an_unmapped_model_file_as_a_launch_argument(self):
         weights = self.root / "model.safetensors"
         weights.write_bytes(self.blob)
