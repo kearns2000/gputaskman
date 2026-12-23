@@ -1229,9 +1229,10 @@ and says it stopped before any sample rose above the threshold.
 `--duration` is the whole time limit, including the wait. The run stops at the earlier of that limit and the
 post-trigger deadline, and it does not sleep past either one just to take another sample. If the run ends after
 a trigger but before the post-window finishes, the lines already written stay and stderr says the capture was
-shortened. A missing parent folder, a parent that is not a folder, or a destination that is a folder is
-refused before sampling, with the same `cannot write` error as ordinary `record`. Other write failures may
-still be discovered at trigger time. Sampling can miss a spike that
+shortened. A missing parent folder, a parent that is not a folder, a destination that is a folder, an empty
+output path, an existing destination that is not a regular file, such as a named pipe, or a Windows pipe path
+such as `\\.\pipe\NAME` or `\\?\pipe\NAME` is refused before sampling, with the same `cannot write` error
+style as ordinary `record`. Other write failures may still be discovered at trigger time. Sampling can miss a spike that
 rises and falls between polls. The capture is context around a high reading; it does not show what caused it.
 The lines still carry the same paths, command-line flags, model names, and local ports as `--json`, so review a
 capture before you share it.

@@ -120,9 +120,13 @@ def record_main(argv: list[str]) -> None:
     ap.add_argument("-o", "--output", required=True, help="file to append to, one --json snapshot per line")
     ap.add_argument("--gpu", type=int, default=0, help="GPU to record (default 0; gputaskman --list-gpus shows the indexes)")
     ap.add_argument("-i", "--interval", type=float, default=1.0, help="seconds between samples (default 1)")
-    ap.add_argument("--duration", type=float, help="stop after this many seconds (default: until Ctrl+C)")
+    ap.add_argument("--duration", type=float,
+                    help="stop after this many seconds (default: until Ctrl+C); "
+                         "with --vram-above-gib the wait counts toward this limit")
     ap.add_argument("--vram-above-gib", type=float,
-                    help="wait and keep one capture when device VRAM used is strictly above this many GiB")
+                    help="wait and keep one capture when device VRAM used is strictly above this many GiB; "
+                         "kept history is capped at 64 MiB and warns once if older samples are dropped; "
+                         "the output file is not created or changed until a trigger")
     ap.add_argument("--before", type=float,
                     help="seconds of history to keep before the trigger (default 60 with --vram-above-gib)")
     ap.add_argument("--after", type=float,
@@ -210,6 +214,9 @@ def record_main(argv: list[str]) -> None:
         else:
             print(f"No sample rose above {args.vram_above_gib:g} GiB; {args.output} was left unchanged.",
                   file=sys.stderr)
+        return
+    if count == 0:
+        print(f"Stopped before anything was written to {args.output}.", file=sys.stderr)
         return
     if shortened:
         print(f"Capture stopped before the {after:g} s post-trigger window finished.", file=sys.stderr)

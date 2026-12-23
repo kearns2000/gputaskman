@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import stat
 import time
 from contextlib import ExitStack, contextmanager
 
@@ -62,8 +63,8 @@ def run_capture(sample, path: str, capture, *, interval: float, duration: float 
             out = append_to(path)
         for line in lines:
             out.write(line + "\n")
-            out.flush()
             flushed += 1
+            out.flush()
         last_at = at
         return 0
 
@@ -74,12 +75,17 @@ def run_capture(sample, path: str, capture, *, interval: float, duration: float 
             return True
         return False
 
+    interrupted = False
+    next_due = None
     try:
         _count, interrupted, next_due = _loop(sample, emit, interval=interval, duration=duration,
                                              clock=clock, sleep=sleep, halt=halt)
     finally:
         if out is not None:
-            out.close()
+            try:
+                out.close()
+            except KeyboardInterrupt:
+                interrupted = True
     shortened = False
     if capture.triggered and interrupted:
         shortened = True
@@ -113,7 +119,16 @@ def _loop(sample, emit, *, interval: float, duration: float | None, clock, sleep
     return count, interrupted, due
 
 
+def windows_pipe_path(path: str) -> bool:
+    normalized = path.replace("/", "\\").lower()
+    return normalized in (r"\\.\pipe", r"\\?\pipe") or normalized.startswith((r"\\.\pipe" + "\\", r"\\?\pipe" + "\\"))
+
+
 def check_destination(path: str) -> None:
+    if not path:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    if windows_pipe_path(path):
+        raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), path)
     parent = os.path.dirname(path) or os.curdir
     if not os.path.exists(parent):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
@@ -121,6 +136,8 @@ def check_destination(path: str) -> None:
         raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
     if os.path.isdir(path):
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+    if os.path.exists(path) and not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), path)
 
 
 def append_to(path: str):
