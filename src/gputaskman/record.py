@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -110,6 +111,16 @@ def _loop(sample, emit, *, interval: float, duration: float | None, clock, sleep
     except KeyboardInterrupt:
         interrupted = True
     return count, interrupted, due
+
+
+def check_destination(path: str) -> None:
+    parent = os.path.dirname(path) or os.curdir
+    if not os.path.exists(parent):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    if not os.path.isdir(parent):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    if os.path.isdir(path):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
 
 
 def append_to(path: str):

@@ -720,7 +720,10 @@ class CaptureCliTests(FileTestCase):
         self.interrupt_at = 2
         err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--duration", "10")
         self.assertFalse(os.path.exists(self.path))
-        self.assertIn("Recorded 0 sample(s)", err)
+        self.assertIn("Stopped before any sample rose above 14 GiB", err)
+        self.assertIn("left unchanged", err)
+        self.assertNotIn("Recorded 0 sample(s)", err)
+        self.assertNotIn("Recorded ", err)
 
     def test_ctrl_c_after_the_trigger_keeps_written_lines(self):
         self.fill([9, 15, 12, 11])
@@ -742,14 +745,65 @@ class CaptureCliTests(FileTestCase):
         self.fill([15])
         err = io.StringIO()
         with self.fake_source(), patch("sys.argv", [
-            "gputaskman", "record", "-o", self.dir.name, "--vram-above-gib", "14", "--duration", "2",
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14", "--duration", "2",
         ]), patch("gputaskman.record.time.monotonic", self.clock), \
                 patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", side_effect=OSError(errno.EACCES, "Permission denied")), \
                 contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
             main()
         self.assertEqual(stop.exception.code, 1)
         self.assertIn("recording to", err.getvalue())
+        self.assertIn("Permission denied", err.getvalue())
         self.assertNotIn("Recorded ", err.getvalue())
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_plainly_unwritable_destination_is_refused_before_collecting(self):
+        missing_parent = os.path.join(self.dir.name, "missing", "out.jsonl")
+        not_a_folder = os.path.join(self.dir.name, "not-a-folder")
+        with open(not_a_folder, "w", encoding="utf-8") as f:
+            f.write("keep")
+        folder = os.path.join(self.dir.name, "folder")
+        os.mkdir(folder)
+        folder_mtime = os.stat(folder).st_mtime_ns
+        cases = {
+            "missing parent": missing_parent,
+            "parent is not a folder": os.path.join(not_a_folder, "out.jsonl"),
+            "destination is a folder": folder,
+        }
+        for name, path in cases.items():
+            with self.subTest(name):
+                self.calls.clear()
+                err = io.StringIO()
+                with self.refused(), patch("sys.argv", [
+                    "gputaskman", "record", "-o", path, "--vram-above-gib", "14", "--duration", "2",
+                ]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                    main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(f"cannot write {path}", err.getvalue())
+                self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "missing")))
+        with open(not_a_folder, encoding="utf-8") as kept:
+            self.assertEqual(kept.read(), "keep")
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(os.stat(folder).st_mtime_ns, folder_mtime)
+
+    def test_the_up_front_destination_check_does_not_create_or_touch_a_good_path(self):
+        original = b'{"taken":0.5}\n{"taken"'
+        with open(self.path, "wb") as f:
+            f.write(original)
+        before = os.stat(self.path)
+        self.fill([9, 10, 14])
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--duration", "3")
+        after = os.stat(self.path)
+        self.assertEqual(self.content(), original)
+        self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(after.st_size, before.st_size)
+        missing = os.path.join(self.dir.name, "still-missing.jsonl")
+        self.samples = 0
+        self.clock.now = 1_700_000_000.0
+        self.fill([9, 10, 14])
+        self.run_cli("-o", missing, "--vram-above-gib", "14", "--duration", "3")
+        self.assertFalse(os.path.exists(missing))
 
     def test_interrupt_during_history_drain_counts_flushed_lines(self):
         self.fill([9, 15])

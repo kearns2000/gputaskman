@@ -160,7 +160,7 @@ def record_main(argv: list[str]) -> None:
     _check_platform()
     _check_gpu(ap, args.gpu)
 
-    from .record import append_to, run, run_capture, source
+    from .record import append_to, check_destination, run, run_capture, source
 
     if not trigger:
         try:
@@ -182,6 +182,11 @@ def record_main(argv: list[str]) -> None:
         print(f"Recorded {count} sample(s) to {args.output}", file=sys.stderr)
         return
 
+    try:
+        check_destination(args.output)
+    except OSError as error:
+        ap.error(f"cannot write {args.output}: {error}")
+
     count = 0
     triggered = shortened = interrupted = False
     try:
@@ -200,7 +205,8 @@ def record_main(argv: list[str]) -> None:
         ap.exit(1, f"{ap.prog}: recording to {args.output} failed: {error}\n")
     if not triggered:
         if interrupted:
-            print(f"Recorded 0 sample(s) to {args.output}", file=sys.stderr)
+            print(f"Stopped before any sample rose above {args.vram_above_gib:g} GiB; "
+                  f"{args.output} was left unchanged.", file=sys.stderr)
         else:
             print(f"No sample rose above {args.vram_above_gib:g} GiB; {args.output} was left unchanged.",
                   file=sys.stderr)
