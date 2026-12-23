@@ -66,6 +66,7 @@ class Capture:
         self.triggered = False
         self.done = False
         self.history_shortened = False
+        self.triggered_at = None
         self._warned = False
         self._deadline = None
 
@@ -97,6 +98,7 @@ class Capture:
         self.history.clear()
         self.retained_bytes = 0
         self.triggered = True
+        self.triggered_at = at
         self._deadline = at + self.after
         if self.after <= 0:
             self.done = True
