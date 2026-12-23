@@ -751,6 +751,41 @@ class CaptureCliTests(FileTestCase):
         self.assertIn("recording to", err.getvalue())
         self.assertNotIn("Recorded ", err.getvalue())
 
+    def test_interrupt_during_history_drain_counts_flushed_lines(self):
+        self.fill([9, 15])
+        real_append = record.append_to
+
+        class InterruptSecondWrite:
+            def __init__(self, inner):
+                self.inner = inner
+                self.writes = 0
+
+            def write(self, text):
+                self.writes += 1
+                if self.writes == 2:
+                    raise KeyboardInterrupt
+                return self.inner.write(text)
+
+            def flush(self):
+                return self.inner.flush()
+
+            def close(self):
+                return self.inner.close()
+
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14",
+            "--before", "60", "--after", "0", "--duration", "5",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", lambda path: InterruptSecondWrite(real_append(path))), \
+                contextlib.redirect_stderr(err):
+            main()
+        self.assertEqual([row["vram_used"] for row in self.records()], [9 * GiB])
+        self.assertIn("Recorded 1 sample(s)", err.getvalue())
+        self.assertNotIn("Recorded 0 sample(s)", err.getvalue())
+        self.assertIn("post-trigger window finished", err.getvalue())
+
     def test_a_failed_flush_after_the_trigger_is_a_recording_error(self):
         self.fill([15, 12])
         output = MagicMock()

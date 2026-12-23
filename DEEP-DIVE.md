@@ -1230,6 +1230,8 @@ post-trigger deadline, and it does not sleep past either one just to take anothe
 a trigger but before the post-window finishes, the lines already written stay and stderr says the capture was
 shortened. An unwritable destination may only be discovered at trigger time. Sampling can miss a spike that
 rises and falls between polls. The capture is context around a high reading; it does not show what caused it.
+The lines still carry the same paths, command-line flags, model names, and local ports as `--json`, so review a
+capture before you share it.
 
 Any line of the file is a normal snapshot, so two of them can go to `diff`:
 

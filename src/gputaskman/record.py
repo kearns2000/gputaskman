@@ -50,21 +50,21 @@ def run_capture(sample, path: str, capture, *, interval: float, duration: float 
     """Sample until one VRAM trigger, writing history only after the match."""
     out = None
     last_at = None
+    flushed = 0
 
     def emit(at, data):
-        nonlocal out, last_at
+        nonlocal out, last_at, flushed
         lines = capture.observe(at, data)
         if not lines:
             return 0
         if out is None:
             out = append_to(path)
-        written = 0
         for line in lines:
             out.write(line + "\n")
             out.flush()
-            written += 1
+            flushed += 1
         last_at = at
-        return written
+        return 0
 
     def halt(due):
         if due is None:
@@ -74,17 +74,19 @@ def run_capture(sample, path: str, capture, *, interval: float, duration: float 
         return False
 
     try:
-        count, interrupted, next_due = _loop(sample, emit, interval=interval, duration=duration,
-                                            clock=clock, sleep=sleep, halt=halt)
+        _count, interrupted, next_due = _loop(sample, emit, interval=interval, duration=duration,
+                                             clock=clock, sleep=sleep, halt=halt)
     finally:
         if out is not None:
             out.close()
     shortened = False
-    if capture.triggered and not capture.done:
+    if capture.triggered and interrupted:
+        shortened = True
+    elif capture.triggered and not capture.done:
         deadline = capture.triggered_at + capture.after
         schedule_done = last_at is not None and (last_at >= deadline or next_due > deadline)
-        shortened = interrupted or not schedule_done
-    return count, capture.triggered, shortened, interrupted
+        shortened = not schedule_done
+    return flushed, capture.triggered, shortened, interrupted
 
 
 def _loop(sample, emit, *, interval: float, duration: float | None, clock, sleep, halt=None):
