@@ -108,6 +108,24 @@ class MatchTests(unittest.TestCase):
              for b, a, how in before_dups],
             [("one", "one", "name"), ("two", None, "gone")])
 
+        same_before = [proc(100, "llama", vram=1), proc(100, "llama", vram=2)]
+        same_after = [proc(100, "llama", vram=10)]
+        same_before_in, same_after_in = copy.deepcopy(same_before), copy.deepcopy(same_after)
+        same_dups = match(same_before, same_after)
+        self.assertEqual(
+            [(None if b is None else b["vram_bytes"], None if a is None else a["vram_bytes"], how)
+             for b, a, how in same_dups],
+            [(None, 10, "new"), (1, None, "gone"), (2, None, "gone")])
+        self.assertEqual(same_before, same_before_in)
+        self.assertEqual(same_after, same_after_in)
+
+        last_before = [proc(100, "other", vram=1), proc(100, "llama", vram=2)]
+        last_after = [proc(100, "llama", vram=10)]
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in match(last_before, last_after)],
+            [("llama", "llama", "name"), ("other", None, "gone")])
+
         both = [proc(7, "same", vram=1), proc(7, "same", vram=2)]
         both_after = [proc(7, "same", vram=10), proc(7, "same", vram=20)]
         both_in, both_after_in = copy.deepcopy(both), copy.deepcopy(both_after)
