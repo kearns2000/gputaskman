@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -79,6 +80,194 @@ class MatchTests(unittest.TestCase):
         d = diff(snap(before, 0, 0), snap(after, 0, 0))
         self.assertIn("H:9", to_text(d))
         self.assertIn("W:41", to_text(d))
+
+    def test_unique_pid_pairs_in_after_order_when_name_and_start_agree(self):
+        before = [proc(11, "alpha", vram=1, started=50.0), proc(12, "beta", vram=2, started=60.0)]
+        after = [proc(12, "beta", vram=20, started=61.0), proc(11, "alpha", vram=10, started=50.5)]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        self.assertEqual(
+            [(b["name"], a["name"], how, b["vram_bytes"], a["vram_bytes"]) for b, a, how in match(before, after)],
+            [("beta", "beta", "pid", 2, 20), ("alpha", "alpha", "pid", 1, 10)])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+    def test_duplicate_host_pid_is_never_paired_by_pid_and_keeps_every_row(self):
+        after_dups = match(
+            [proc(100, "llama", vram=1)],
+            [proc(100, "one", vram=10), proc(100, "two", vram=20)])
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in after_dups],
+            [(None, "one", "new"), (None, "two", "new"), ("llama", None, "gone")])
+
+        before_dups = match(
+            [proc(100, "one", vram=1), proc(100, "two", vram=2)],
+            [proc(100, "one", vram=10)])
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in before_dups],
+            [("one", "one", "name"), ("two", None, "gone")])
+
+        both = [proc(7, "same", vram=1), proc(7, "same", vram=2)]
+        both_after = [proc(7, "same", vram=10), proc(7, "same", vram=20)]
+        both_in, both_after_in = copy.deepcopy(both), copy.deepcopy(both_after)
+        both_dups = match(both, both_after)
+        self.assertEqual(
+            [(None if b is None else b["vram_bytes"], None if a is None else a["vram_bytes"], how)
+             for b, a, how in both_dups],
+            [(None, 10, "new"), (None, 20, "new"), (1, None, "gone"), (2, None, "gone")])
+        self.assertEqual(both, both_in)
+        self.assertEqual(both_after, both_after_in)
+        self.assertEqual(sorted(id(b) for b, _, _ in both_dups if b is not None),
+                         sorted(id(row) for row in both))
+        self.assertEqual(sorted(id(a) for _, a, _ in both_dups if a is not None),
+                         sorted(id(row) for row in both_after))
+
+    def test_same_pid_on_two_hosts_is_matched_independently(self):
+        before = [proc(9, "win", vram=2, host="windows"), proc(9, "local", vram=1)]
+        after = [proc(9, "local", vram=10), proc(9, "win", vram=20, host="windows")]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        self.assertEqual(
+            [(b["host"], b["name"], a["host"], a["name"], how) for b, a, how in match(before, after)],
+            [(None, "local", None, "local", "pid"), ("windows", "win", "windows", "win", "pid")])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+        mixed_before = [proc(9, "a", vram=1), proc(9, "b", vram=2), proc(9, "w", vram=3, host="windows")]
+        mixed_after = [proc(9, "w", vram=30, host="windows"), proc(9, "b", vram=20), proc(9, "a", vram=10)]
+        self.assertEqual(
+            [(b["name"], a["name"], how) for b, a, how in match(mixed_before, mixed_after)],
+            [("w", "w", "pid"), ("b", "b", "name"), ("a", "a", "name")])
+
+    def test_duplicate_pid_still_pairs_unique_names_and_ports(self):
+        before = [proc(5, "one", vram=1), proc(5, "two", vram=2), proc(9, "keep", vram=3)]
+        after = [proc(5, "two", vram=20), proc(5, "one", vram=10), proc(9, "keep", vram=30)]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        self.assertEqual(
+            [(b["name"], a["name"], how) for b, a, how in match(before, after)],
+            [("keep", "keep", "pid"), ("two", "two", "name"), ("one", "one", "name")])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+        ports_before = [proc(5, "llama", vram=1, ports=[8080]), proc(5, "llama", vram=2, ports=[8081])]
+        ports_after = [proc(5, "llama", vram=20, ports=[8081]), proc(5, "llama", vram=10, ports=[8080])]
+        self.assertEqual(
+            [(b["ports"], a["ports"], how, b["vram_bytes"], a["vram_bytes"])
+             for b, a, how in match(ports_before, ports_after)],
+            [([8081], [8081], "name+ports", 2, 20), ([8080], [8080], "name+ports", 1, 10)])
+
+        both_before = [proc(7, "alpha", vram=1, ports=[1]), proc(7, "beta", vram=2, ports=[2])]
+        both_after = [proc(7, "beta", vram=20, ports=[2]), proc(7, "alpha", vram=10, ports=[1])]
+        self.assertEqual(
+            [(b["name"], a["name"], how) for b, a, how in match(both_before, both_after)],
+            [("beta", "beta", "name+ports"), ("alpha", "alpha", "name+ports")])
+
+    def test_recycled_pid_veto_keeps_ordered_new_gone_and_unrelated_fallback(self):
+        before = [proc(42, "old", vram=1, started=100.0), proc(50, "solo", vram=2, started=100.0)]
+        after = [proc(42, "new", vram=10, started=200.0), proc(60, "solo", vram=20, started=200.0)]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in match(before, after)],
+            [("solo", "solo", "name"), (None, "new", "new"), ("old", None, "gone")])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+        ports_before = [proc(5, "llama", vram=1, ports=[8080], started=100.0),
+                        proc(5, "llama", vram=2, ports=[8081], started=100.0)]
+        ports_after = [proc(5, "llama", vram=10, ports=[8080], started=200.0),
+                       proc(5, "llama", vram=20, ports=[8081], started=100.0)]
+        self.assertEqual(
+            [(None if b is None else b["ports"], None if a is None else a["ports"], how)
+             for b, a, how in match(ports_before, ports_after)],
+            [([8081], [8081], "name+ports"), (None, [8080], "new"), ([8080], None, "gone")])
+
+    def test_invalid_identity_rows_keep_existing_filtering(self):
+        before = [proc(1, "real", vram=1), proc(True, "flag", vram=2), proc(None, "missing", vram=3),
+                  proc(4, "foo", vram=4, host={"bad": 1}), proc(7, "?", vram=5), "skip",
+                  proc(8, "(outside this container)", vram=6, host="outside")]
+        after = [proc(True, "flag", vram=20), proc(1, "real", vram=10), proc(None, "missing", vram=30),
+                 proc(4, "foo", vram=40), proc(9, "?", vram=50), None,
+                 proc(10, "(outside this container)", vram=60, host="outside")]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        result = match(before, after)
+        self.assertEqual(
+            [(None if b is None else (b["pid"], type(b["pid"]).__name__, b["name"], b["host"], b["vram_bytes"]),
+              None if a is None else (a["pid"], type(a["pid"]).__name__, a["name"], a["host"], a["vram_bytes"]),
+              how)
+             for b, a, how in result],
+            [((1, "int", "real", None, 1), (1, "int", "real", None, 10), "pid"),
+             ((True, "bool", "flag", None, 2), (True, "bool", "flag", None, 20), "name"),
+             ((None, "NoneType", "missing", None, 3), (None, "NoneType", "missing", None, 30), "name"),
+             (None, (4, "int", "foo", None, 40), "new"),
+             (None, (9, "int", "?", None, 50), "new"),
+             (None, (10, "int", "(outside this container)", "outside", 60), "new"),
+             ((4, "int", "foo", {"bad": 1}, 4), None, "gone"),
+             ((7, "int", "?", None, 5), None, "gone"),
+             ((8, "int", "(outside this container)", "outside", 6), None, "gone")])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+        beside = match([proc(1, "foo", vram=1)], [proc(True, "foo", vram=2)])
+        self.assertEqual(len(beside), 1)
+        b, a, how = beside[0]
+        self.assertEqual(how, "name")
+        self.assertEqual(b["pid"], 1)
+        self.assertIs(type(b["pid"]), int)
+        self.assertIs(a["pid"], True)
+        apart = match([proc(1, "foo", vram=1)], [proc(True, "bar", vram=2)])
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how) for b, a, how in apart],
+            [(None, "bar", "new"), ("foo", None, "gone")])
+
+        same_placeholder = match([proc(7, "?", vram=1)], [proc(7, "?", vram=10)])
+        self.assertEqual([(b["name"], a["name"], how) for b, a, how in same_placeholder], [("?", "?", "pid")])
+
+    def test_empty_one_sided_unequal_and_reversed_rows_keep_order(self):
+        self.assertEqual(match([], []), [])
+
+        after_only = [proc(1, "a", vram=1), proc(2, "b", vram=2)]
+        self.assertEqual(
+            [(a["name"], how) for b, a, how in match([], after_only)],
+            [("a", "new"), ("b", "new")])
+        before_only = [proc(1, "a", vram=1), proc(2, "b", vram=2)]
+        self.assertEqual(
+            [(b["name"], how) for b, a, how in match(before_only, [])],
+            [("a", "gone"), ("b", "gone")])
+
+        before = [proc(1, "a", vram=1), proc(3, "gone", vram=3)]
+        after = [proc(2, "new", vram=2), proc(1, "a", vram=10)]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in match(before, after)],
+            [("a", "a", "pid"), (None, "new", "new"), ("gone", None, "gone")])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+        reversed_before = [proc(1, "a", vram=1), proc(2, "b", vram=2), proc(3, "c", vram=3)]
+        reversed_after = [proc(3, "c", vram=30), proc(9, "new", vram=9), proc(1, "a", vram=10)]
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in match(reversed_before, reversed_after)],
+            [("c", "c", "pid"), ("a", "a", "pid"), (None, "new", "new"), ("b", None, "gone")])
+
+    def test_zero_and_negative_pids_pair_when_unique_and_fall_back_when_duplicated(self):
+        before = [proc(0, "zero", vram=1), proc(-5, "neg", vram=2)]
+        after = [proc(-5, "neg", vram=20), proc(0, "zero", vram=10)]
+        before_in, after_in = copy.deepcopy(before), copy.deepcopy(after)
+        self.assertEqual(
+            [(b["pid"], a["pid"], how) for b, a, how in match(before, after)],
+            [(-5, -5, "pid"), (0, 0, "pid")])
+        self.assertEqual(before, before_in)
+        self.assertEqual(after, after_in)
+
+        dup_before = [proc(0, "z1", vram=1), proc(0, "z2", vram=2)]
+        dup_after = [proc(0, "z1", vram=10)]
+        self.assertEqual(
+            [(None if b is None else b["name"], None if a is None else a["name"], how)
+             for b, a, how in match(dup_before, dup_after)],
+            [("z1", "z1", "name"), ("z2", None, "gone")])
 
 
 class PidReuseTests(unittest.TestCase):
