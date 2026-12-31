@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 
 from .dxgi import split_pci
 from .llm import gb
@@ -128,10 +129,10 @@ def match(before: list[dict], after: list[dict]) -> list[tuple[dict | None, dict
     after = [p for p in after if isinstance(p, dict)]
     keys = [(_host_key(p), _num(p.get("pid"))) for p in before]
     valid_keys = [(host, pid) for (ok, host), pid in keys if ok and pid is not None]
-    unique = {k for k in valid_keys if valid_keys.count(k) == 1}
+    unique = {k for k, n in Counter(valid_keys).items() if n == 1}
     after_keys = [(_host_key(p), _num(p.get("pid"))) for p in after]
     valid_after = [(host, pid) for (ok, host), pid in after_keys if ok and pid is not None]
-    unique_after = {k for k in valid_after if valid_after.count(k) == 1}
+    unique_after = {k for k, n in Counter(valid_after).items() if n == 1}
     left = dict(enumerate(before))
     by_pid = {(host, pid): i for i, ((ok, host), pid) in enumerate(keys) if ok and (host, pid) in unique}
     pairs: list[tuple[dict | None, dict | None, str]] = []
